@@ -1,0 +1,51 @@
+#!/bin/sh
+# ============================================================
+# S30nvram — mount factory-provisioning NVRAM at boot.
+# ============================================================
+#
+# HUK (Hardware Unique Key) is derived deterministically from the
+# SoC serial number and the boot-time keyseed so it doesn't need to
+# be persisted anywhere on flash. Both inputs are recoverable from
+# the device state:
+#
+#   CPU_ID   - set by the SoC boot ROM, exposed via /proc/cpuinfo
+#              at runtime. Also logged by the kernel on boot (see
+#              "CPU: serial <hex>" line in dmesg / bootlog.txt).
+#
+#   KEYSEED  - provisioned into the U-Boot environment at factory.
+#              Readable at runtime via `fw_printenv -n keyseed`.
+#              Stored in the "uboot-env" MTD partition.
+#
+# MTD partition map (see mtdparts= in U-Boot env):
+#   mtd0 = bootloader   mtd1 = uboot-env   mtd2 = rootfs
+#   mtd3 = nvram        mtd4 = userdata
+#
+# NVRAM (mtd3) layout:
+#   offset 0x00 .. 0x10  - 16-byte AES-CBC IV
+#   offset 0x10 .. EOF   - AES-256-CBC ciphertext
+#                          (trailing 0x00 padding after ciphertext
+#                           is partition slack; strip before decrypt)
+#
+# ============================================================
+
+CPU_ID=$(cat /proc/cpuinfo | grep -i "serial" | awk '{print $NF}')
+KEYSEED=$(fw_printenv -n keyseed 2>/dev/null)
+
+[ -z "$CPU_ID" ] || [ -z "$KEYSEED" ] && exit 1
+
+# HUK = SHA256( CPU_ID_ascii || KEYSEED_ascii )
+# Both inputs concatenated as ASCII strings (no separator, no newline).
+HUK=$(printf '%s%s' "$CPU_ID" "$KEYSEED" | sha256sum | cut -d' ' -f1)
+
+# Read the 16-byte IV from the start of the NVRAM partition.
+IV_HEX=$(dd if=/dev/mtd3 bs=16 count=1 2>/dev/null | xxd -p -c 32)
+
+# Decrypt the ciphertext (skipping the 16-byte IV at the start).
+# NOTE: `-iflag skip_bytes=16` requires openssl >= 3.2. On older
+# openssl, extract the ciphertext to a separate file first, e.g.:
+#     dd if=/dev/mtd3 bs=1 skip=16 of=/tmp/body.enc
+#     openssl enc -aes-256-cbc -d -K "$HUK" -iv "$IV_HEX" \
+#         -in /tmp/body.enc -out /tmp/nvram.dec
+openssl enc -aes-256-cbc -d -K "$HUK" -iv "$IV_HEX" \
+    -in /dev/mtd3 -out /tmp/nvram.dec \
+    -iflag skip_bytes=16
